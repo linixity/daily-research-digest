@@ -8,7 +8,7 @@
 2. 自动抓取 10 个国际权威一手信源的 RSS / Atom 订阅；
 3. 支持调用 Gemini API 自动筛选、翻译并提炼“核心事件 + 经济学机制 + 数据线索”；
 4. 若未配置 API Key，自动降级为排版精美的原始双语资讯汇总邮件；
-5. 支持 QQ 邮箱、163 邮箱、Gmail、Outlook 等标准 SMTP 服务，配合 GitHub Actions 免费每日定时推送。
+5. 支持 163 邮箱、QQ 邮箱、Gmail、Outlook 等标准 SMTP 服务，配合 GitHub Actions 免费每日定时推送。
 """
 
 import os
@@ -131,13 +131,11 @@ def parse_date_safe(date_str: str) -> str:
     if not date_str:
         return ""
     date_str = date_str.strip()
-    # 尝试 RFC 2822 (RSS)
     try:
         dt = parsedate_to_datetime(date_str)
         return dt.strftime("%Y-%m-%d")
     except Exception:
         pass
-    # 尝试 ISO 8601 (Atom / RDF)
     match = re.search(r"(\d{4}-\d{2}-\d{2})", date_str)
     if match:
         return match.group(1)
@@ -161,7 +159,6 @@ def fetch_single_feed(feed_cfg: dict, timeout: int = 20) -> list:
         print(f"[WARN] XML 解析失败 ({feed_cfg['name']}): {exc}")
         return items
 
-    # 兼容 RSS 2.0 (<item>)、RDF (<item>) 与 Atom (<entry>)
     nodes = [el for el in root.iter() if strip_ns(el.tag) in ("item", "entry")]
 
     for node in nodes[: feed_cfg.get("limit", 4)]:
@@ -177,7 +174,6 @@ def fetch_single_feed(feed_cfg: dict, timeout: int = 20) -> list:
             if tag == "title" and not title:
                 title = clean_html_text(text, max_len=200)
             elif tag == "link" and not link:
-                # Atom 的链接通常在 href 属性中
                 href = child.attrib.get("href", "").strip()
                 link = href if href else text
             elif tag in ("description", "summary", "content") and not summary:
@@ -227,7 +223,6 @@ def generate_ai_briefing(items: list, today_str: str) -> str:
         f"{model}:generateContent?key={api_key}"
     )
 
-    # 精简喂给模型的上下文
     feed_lines = []
     for idx, it in enumerate(items, 1):
         feed_lines.append(
@@ -277,7 +272,6 @@ def generate_ai_briefing(items: list, today_str: str) -> str:
             data = json.loads(resp.read().decode("utf-8"))
         parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
         html_fragment = "".join(p.get("text", "") for p in parts).strip()
-        # 清理可能误带的代码块围栏
         html_fragment = re.sub(r"^```html\s*", "", html_fragment, flags=re.IGNORECASE)
         html_fragment = re.sub(r"\s*```$", "", html_fragment)
         return html_fragment
@@ -392,7 +386,7 @@ def build_email_html(today_str: str, ai_html: str, items: list) -> str:
 
 
 # =========================================================
-# 5. SMTP 邮件发送模块
+# 5. SMTP 邮件发送模块（已针对 163 邮箱严格校验做兼容优化）
 # =========================================================
 def send_email(subject: str, html_body: str) -> None:
     """通过环境变量配置的 SMTP 服务发送 HTML 邮件。"""
@@ -408,7 +402,8 @@ def send_email(subject: str, html_body: str) -> None:
         )
 
     msg = MIMEMultipart("alternative")
-    msg["From"] = f"研究前沿助手 <{smtp_user}>"
+    # 163 邮箱要求 From 与认证账号严格一致，直接填纯邮箱地址最稳妥，避免 553/554 退信
+    msg["From"] = smtp_user
     msg["To"] = recipient
     msg["Subject"] = Header(subject, "utf-8")
     msg.attach(MIMEText(html_body, "html", "utf-8"))
@@ -431,7 +426,6 @@ def send_email(subject: str, html_body: str) -> None:
 # 6. 主入口
 # =========================================================
 def main() -> None:
-    # 使用北京时间（UTC+8）标注日期
     bj_tz = timezone(timedelta(hours=8))
     today_str = datetime.now(bj_tz).strftime("%Y-%m-%d")
     print(f"[INFO] 开始生成 {today_str} 每日研究前沿简报...")
@@ -445,7 +439,6 @@ def main() -> None:
     email_html = build_email_html(today_str, ai_html, items)
     subject = f"【研究前沿每日简报】创新·发明人·国际金融·供应链 ({today_str})"
 
-    # 本地预览测试模式：设置 DRY_RUN=1 可直接导出 HTML 检查效果而不发邮件
     if os.environ.get("DRY_RUN") == "1":
         out_path = "preview_digest.html"
         with open(out_path, "w", encoding="utf-8") as f:
