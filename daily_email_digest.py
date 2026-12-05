@@ -27,6 +27,215 @@ from email.header import Header
 from email.utils import parsedate_to_datetime
 
 # =========================================================
+# 1. 权威一手信源配置（覆盖：创新、发明人流动、国际金融、供应链）
+# =========================================================
+FEEDS = [
+    {
+        "category": "创新与发明人流动",
+        "source": "MIT Technology Review",
+        "url": "https://www.technologyreview.com/feed/",
+        "limit": 4,
+    },
+    {
+        "category": "创新与发明人流动",
+        "source": "Patently-O (专利政策与判例)",
+        "url": "https://patentlyo.com/feed",
+        "limit": 4,
+    },
+    {
+        "category": "国际金融与跨境资本",
+        "source": "IMF Blog",
+        "url": "https://www.imf.org/en/Blogs/rss",
+        "limit": 4,
+    },
+    {
+        "category": "国际金融与跨境资本",
+        "source": "BIS Research & FSI",
+        "url": "https://www.bis.org/doclist/bis_fsi_publs.rss",
+        "limit": 4,
+    },
+    {
+        "category": "国际金融与跨境资本",
+        "source": "The Economist (Finance & Economics)",
+        "url": "https://www.economist.com/finance-and-economics/rss.xml",
+        "limit": 4,
+    },
+    {
+        "category": "全球供应链与贸易",
+        "source": "PIIE (彼得森国际经济研究所)",
+        "url": "https://www.piie.com/rss.xml",
+        "limit": 4,
+    },
+    {
+        "category": "全球供应链与贸易",
+        "source": "NY Fed - Liberty Street Economics",
+        "url": "https://libertystreeteconomics.newyorkfed.org/feed/",
+        "limit": 4,
+    },
+    {
+        "category": "全球供应链与贸易",
+        "source": "Financial Times - Global Economy",
+        "url": "https://www.ft.com/global-economy?format=rss",
+        "limit": 4,
+    },
+    {
+        "category": "学术前沿 (NBER / VoxEU)",
+        "source": "VoxEU (CEPR)",
+        "url": "https://cepr.org/rss/vox-content",
+        "limit": 5,
+    },
+    {
+        "category": "学术前沿 (NBER / VoxEU)",
+        "source": "NBER New Working Papers",
+        "url": "https://www.nber.org/rss/new.xml",
+        "limit": 6,
+    },
+]
+
+USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+)
+
+
+# =========================================================
+# 2. RSS / Atom 抓取与清洗模块（零第三方依赖）
+# =========================================================
+def _strip_html(raw_text: str, max_len: int = 240) -> str:
+    """去除摘要中的 HTML 标签并截断过长文本。"""
+    if not raw_text:
+        return ""
+    text = html.unescape(raw_text)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > max_len:
+        text = text[: max_len - 1].rstrip() + "…"
+    return text
+
+
+def _format_date(date_str: str) -> str:
+    """尽量将 RSS/Atom 中的日期字符串标准化为 YYYY-MM-DD。"""
+    if not date_str:
+        return ""
+    date_str = date_str.strip()
+    try:
+        dt = parsedate_to_datetime(date_str)
+        return dt.strftime("%Y-%m-%d")
+    except Exception:
+        pass
+    match = re.search(r"(\d{4}-\d{2}-\d{2})", date_str)
+    return match.group(1) if match else date_str[:16]
+
+
+def _local_name(tag: str) -> str:
+    """去掉 XML 命名空间前缀。"""
+    return tag.split("}", 1)[-1] if "}" in tag else tag
+
+
+def _find_child_text(elem: ET.Element, names: tuple) -> str:
+    """按候选标签名查找直接子节点的文本。"""
+    for child in elem:
+        if _local_name(child.tag) in names and child.text:
+            return child.text.strip()
+    return ""
+
+
+def _find_atom_link(entry: ET.Element) -> str:
+    """解析 Atom entry 中的链接。"""
+    for child in entry:
+        if _local_name(child.tag) == "link":
+            href = child.attrib.get("href", "").strip()
+            rel = child.attrib.get("rel", "alternate")
+            if href and rel == "alternate":
+                return href
+            if href:
+                return href
+            if child.text and child.text.strip():
+                return child.text.strip()
+    return ""
+
+
+def fetch_feed_items(feed: dict) -> list:
+    """抓取单个 RSS 或 Atom 订阅源并解析最新条目。"""
+    req = urllib.request.Request(
+        feed["url"],
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml, */*",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        xml_bytes = resp.read()
+
+    root = ET.fromstring(xml_bytes)
+    root_name = _local_name(root.tag).lower()
+    items = []
+
+    if root_name == "feed":
+        # Atom 格式
+        entries = [el for el in root if _local_name(el.tag) == "entry"]
+        for entry in entries[: feed["limit"]]:
+            title = _strip_html(_find_child_text(entry, ("title",)), max_len=200)
+            link = _find_atom_link(entry)
+            summary = _strip_html(_find_child_text(entry, ("summary", "content")))
+            date_raw = _find_child_text(entry, ("updated", "published"))
+            if title and link:
+                items.append(
+                    {
+                        "category": feed["category"],
+                        "source": feed["source"],
+                        "title": title,
+                        "link": link,
+                        "summary": summary,
+                        "date": _format_date(date_raw),
+                    }
+                )
+    else:
+        # 标准 RSS 2.0 / RDF 格式
+        entries = [el for el in root.iter() if _local_name(el.tag) == "item"]
+        for item in entries[: feed["limit"]]:
+            title = _strip_html(_find_child_text(item, ("title",)), max_len=200)
+            link = _find_child_text(item, ("link", "guid"))
+            summary = _strip_html(_find_child_text(item, ("description", "encoded", "summary")))
+            date_raw = _find_child_text(item, ("pubDate", "date", "dc:date"))
+            if title and link:
+                items.append(
+                    {
+                        "category": feed["category"],
+                        "source": feed["source"],
+                        "title": title,
+                        "link": link,
+                        "summary": summary,
+                        "date": _format_date(date_raw),
+                    }
+                )
+
+    return items
+
+
+def collect_all_feeds() -> list:
+    """遍历抓取全部配置信源，单源失败自动跳过并打印日志。"""
+    all_items = []
+    seen_links = set()
+
+    for feed in FEEDS:
+        try:
+            fetched = fetch_feed_items(feed)
+            added = 0
+            for it in fetched:
+                if it["link"] not in seen_links:
+                    seen_links.add(it["link"])
+                    all_items.append(it)
+                    added += 1
+            print(f"[INFO] {feed['source']}: 成功获取 {added} 条")
+        except Exception as exc:
+            print(f"[WARN] {feed['source']} 抓取失败，已跳过: {exc}")
+
+    print(f"[INFO] 共聚合 {len(all_items)} 条原始前沿资讯。")
+    return all_items
+
+
+# =========================================================
 # 3. AI 精编简报模块（支持 DeepSeek / Gemini，自动降级）
 # =========================================================
 def _clean_html_fragment(text: str) -> str:
