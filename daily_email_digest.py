@@ -27,201 +27,88 @@ from email.header import Header
 from email.utils import parsedate_to_datetime
 
 # =========================================================
-# 1. 核心一手信源配置（按四大研究方向分组）
+# 3. AI 精编简报模块（支持 DeepSeek / Gemini，自动降级）
 # =========================================================
-RSS_FEEDS = [
-    # 创新与发明人流动
-    {
-        "category": "创新与发明人流动",
-        "name": "MIT Technology Review",
-        "url": "https://www.technologyreview.com/feed/",
-        "limit": 4,
-    },
-    {
-        "category": "创新与发明人流动",
-        "name": "Patently-O (专利政策与判例)",
-        "url": "https://patentlyo.com/feed",
-        "limit": 4,
-    },
-    # 国际金融与跨境资本
-    {
-        "category": "国际金融与跨境资本",
-        "name": "IMF Blog",
-        "url": "https://www.imf.org/en/Blogs/rss",
-        "limit": 4,
-    },
-    {
-        "category": "国际金融与跨境资本",
-        "name": "BIS Research & Publications",
-        "url": "https://www.bis.org/doclist/bis_fsi_publs.rss",
-        "limit": 4,
-    },
-    {
-        "category": "国际金融与跨境资本",
-        "name": "The Economist (Finance & Economics)",
-        "url": "https://www.economist.com/finance-and-economics/rss.xml",
-        "limit": 4,
-    },
-    # 全球供应链与贸易
-    {
-        "category": "全球供应链与贸易",
-        "name": "PIIE (彼得森国际经济研究所)",
-        "url": "https://www.piie.com/rss.xml",
-        "limit": 4,
-    },
-    {
-        "category": "全球供应链与贸易",
-        "name": "NY Fed · Liberty Street Economics",
-        "url": "https://libertystreeteconomics.newyorkfed.org/feed/",
-        "limit": 4,
-    },
-    {
-        "category": "全球供应链与贸易",
-        "name": "Financial Times · Global Economy",
-        "url": "https://www.ft.com/global-economy?format=rss",
-        "limit": 4,
-    },
-    # 学术前沿
-    {
-        "category": "学术前沿 (NBER / VoxEU)",
-        "name": "VoxEU (CEPR)",
-        "url": "https://cepr.org/rss/vox-content",
-        "limit": 5,
-    },
-    {
-        "category": "学术前沿 (NBER / VoxEU)",
-        "name": "NBER New Working Papers",
-        "url": "https://www.nber.org/rss/new.xml",
-        "limit": 8,
-    },
-]
-
-# 请求头，防止部分网站拦截默认 Python-urllib
-HTTP_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-    ),
-    "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml, */*",
-}
+def _clean_html_fragment(text: str) -> str:
+    """清理大模型可能附带的 Markdown 代码块包裹标记。"""
+    text = text.strip()
+    text = re.sub(r"^```html\s*", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s*```$", "", text)
+    return text.strip()
 
 
-# =========================================================
-# 2. RSS / Atom 抓取与解析模块（零第三方依赖）
-# =========================================================
-def clean_html_text(raw_text: str, max_len: int = 280) -> str:
-    """去除 HTML 标签、解码实体并压缩空白字符。"""
-    if not raw_text:
-        return ""
-    text = re.sub(r"<[^>]+>", " ", raw_text)
-    text = html.unescape(text)
-    text = re.sub(r"\s+", " ", text).strip()
-    if len(text) > max_len:
-        return text[: max_len - 3] + "..."
-    return text
+def _call_deepseek(prompt: str, api_key: str) -> str:
+    """调用 DeepSeek API（OpenAI 兼容接口）生成精编 HTML 简报。"""
+    base_url = os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com").rstrip("/")
+    model = os.environ.get("DEEPSEEK_MODEL", "deepseek-chat").strip()
+    endpoint = f"{base_url}/chat/completions"
+
+    payload = {
+        "model": model,
+        "messages": [
+            {
+                "role": "system",
+                "content": "你是一位资深经济学与金融学顶刊研究员，擅长从国际新闻与工作论文中提炼核心事实、经济学机制与微观数据线索，输出干净的中文 HTML 片段。",
+            },
+            {"role": "user", "content": prompt},
+        ],
+        "temperature": 0.3,
+    }
+
+    req = urllib.request.Request(
+        endpoint,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+        },
+        method="POST",
+    )
+
+    with urllib.request.urlopen(req, timeout=90) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    content = data["choices"][0]["message"]["content"]
+    return _clean_html_fragment(content)
 
 
-def strip_ns(tag: str) -> str:
-    """去除 XML 标签中的命名空间前缀。"""
-    return tag.split("}", 1)[-1] if "}" in tag else tag
-
-
-def parse_date_safe(date_str: str) -> str:
-    """尽量将 RSS/Atom 日期标准化为 YYYY-MM-DD。"""
-    if not date_str:
-        return ""
-    date_str = date_str.strip()
-    try:
-        dt = parsedate_to_datetime(date_str)
-        return dt.strftime("%Y-%m-%d")
-    except Exception:
-        pass
-    match = re.search(r"(\d{4}-\d{2}-\d{2})", date_str)
-    if match:
-        return match.group(1)
-    return date_str[:16]
-
-
-def fetch_single_feed(feed_cfg: dict, timeout: int = 20) -> list:
-    """抓取并解析单个 RSS/Atom 源，返回标准化的条目列表。"""
-    items = []
-    req = urllib.request.Request(feed_cfg["url"], headers=HTTP_HEADERS)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            xml_bytes = resp.read()
-    except Exception as exc:
-        print(f"[WARN] 抓取失败 ({feed_cfg['name']}): {exc}")
-        return items
-
-    try:
-        root = ET.fromstring(xml_bytes)
-    except ET.ParseError as exc:
-        print(f"[WARN] XML 解析失败 ({feed_cfg['name']}): {exc}")
-        return items
-
-    nodes = [el for el in root.iter() if strip_ns(el.tag) in ("item", "entry")]
-
-    for node in nodes[: feed_cfg.get("limit", 4)]:
-        title = ""
-        link = ""
-        summary = ""
-        pub_date = ""
-
-        for child in node:
-            tag = strip_ns(child.tag).lower()
-            text = (child.text or "").strip()
-
-            if tag == "title" and not title:
-                title = clean_html_text(text, max_len=200)
-            elif tag == "link" and not link:
-                href = child.attrib.get("href", "").strip()
-                link = href if href else text
-            elif tag in ("description", "summary", "content") and not summary:
-                summary = clean_html_text(text, max_len=320)
-            elif tag in ("pubdate", "published", "updated", "date") and not pub_date:
-                pub_date = parse_date_safe(text)
-
-        if title and link:
-            items.append(
-                {
-                    "category": feed_cfg["category"],
-                    "source": feed_cfg["name"],
-                    "title": title,
-                    "link": link,
-                    "summary": summary,
-                    "date": pub_date,
-                }
-            )
-    return items
-
-
-def collect_all_feeds() -> list:
-    """汇总全部信源的最新条目。"""
-    all_items = []
-    for cfg in RSS_FEEDS:
-        fetched = fetch_single_feed(cfg)
-        print(f"[INFO] {cfg['name']}: 获取 {len(fetched)} 条")
-        all_items.extend(fetched)
-    return all_items
-
-
-# =========================================================
-# 3. Gemini AI 精编简报模块（可选，支持自动降级）
-# =========================================================
-def generate_ai_briefing(items: list, today_str: str) -> str:
-    """
-    调用 Gemini API 对抓取的原始资讯进行筛选、翻译与经济学机制提炼。
-    若未配置 GEMINI_API_KEY 或调用失败，返回空字符串以触发原始列表降级模式。
-    """
-    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if not api_key or not items:
-        return ""
-
+def _call_gemini(prompt: str, api_key: str) -> str:
+    """调用 Gemini API 生成精编 HTML 简报。"""
     model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
     endpoint = (
         f"https://generativelanguage.googleapis.com/v1beta/models/"
         f"{model}:generateContent?key={api_key}"
     )
+
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "temperature": 0.3,
+        },
+    }
+
+    req = urllib.request.Request(
+        endpoint,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+    content = "".join(p.get("text", "") for p in parts)
+    return _clean_html_fragment(content)
+
+
+def generate_ai_briefing(items: list, today_str: str) -> str:
+    """
+    调用 DeepSeek 或 Gemini API 对抓取的原始资讯进行筛选、翻译与经济学机制提炼。
+    优先读取 DEEPSEEK_API_KEY；若均未配置或调用失败，返回空字符串以触发原始列表降级模式。
+    """
+    deepseek_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if (not deepseek_key and not gemini_key) or not items:
+        return ""
 
     feed_lines = []
     for idx, it in enumerate(items, 1):
@@ -253,31 +140,22 @@ def generate_ai_briefing(items: list, today_str: str) -> str:
 请同时在最顶部增加一个简短的【今日核心洞察】小框（2-3 句话概括今天最值得留意的 1-2 个交叉信号）。
 """
 
-    payload = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "temperature": 0.3,
-        },
-    }
+    if deepseek_key:
+        try:
+            print("[INFO] 正在调用 DeepSeek API 生成中文精编简报...")
+            return _call_deepseek(prompt, deepseek_key)
+        except Exception as exc:
+            print(f"[WARN] DeepSeek 摘要生成失败: {exc}")
 
-    req = urllib.request.Request(
-        endpoint,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
+    if gemini_key:
+        try:
+            print("[INFO] 正在调用 Gemini API 生成中文精编简报...")
+            return _call_gemini(prompt, gemini_key)
+        except Exception as exc:
+            print(f"[WARN] Gemini 摘要生成失败: {exc}")
 
-    try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
-        html_fragment = "".join(p.get("text", "") for p in parts).strip()
-        html_fragment = re.sub(r"^```html\s*", "", html_fragment, flags=re.IGNORECASE)
-        html_fragment = re.sub(r"\s*```$", "", html_fragment)
-        return html_fragment
-    except Exception as exc:
-        print(f"[WARN] Gemini 摘要生成失败，将自动降级为原始信源汇总: {exc}")
-        return ""
+    print("[WARN] AI 摘要不可用，将自动降级为原始信源汇总。")
+    return ""
 
 
 # =========================================================
@@ -344,7 +222,7 @@ def build_email_html(today_str: str, ai_html: str, items: list) -> str:
     else:
         main_section = f"""
         <div style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:8px; padding:12px 14px; font-size:13px; color:#475569; margin-bottom:18px;">
-            当前为<strong>直出信源模式</strong>（未配置 GEMINI_API_KEY 或 AI 服务暂不可用）。以下为今日从 10 个权威源自动抓取的最新条目：
+            当前为<strong>直出信源模式</strong>（未配置 DEEPSEEK_API_KEY / GEMINI_API_KEY 或 AI 服务暂不可用）。以下为今日从 10 个权威源自动抓取的最新条目：
         </div>
         {build_raw_items_html(items)}
         """
